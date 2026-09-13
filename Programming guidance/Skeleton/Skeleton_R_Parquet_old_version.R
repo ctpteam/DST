@@ -1,7 +1,11 @@
 # *************************************************************************************
 # BEST PRACTICE TEMPLATE
 # Danish register research with targets + DuckDB + Parquet
-# *************************************************************************************
+# 
+# Important Note: This pipeline completed nicely on windows and failed on ubuntu because
+# the dirstart object could not be found.  It is likely that user will find it necessary
+# to simplify the directories in the pipeline
+#*************************************************************************************
 #
 # Purpose
 # -------
@@ -12,16 +16,18 @@
 #
 # Main principles
 # ---------------
-# 1. Do heavy work inside DuckDB: scan, select columns, filter rows, and join to the
-#    study population before collect().
+# 1. Do heavy work inside DuckDB: 
 # 2. Use Arrow mainly for small/simple datasets or for interactive inspection.
-# 3. Do not place head() early in a pipeline.  Use TEST_LIMIT at the END of the SQL
-#    query.  Remove or set TEST_LIMIT <- NULL for production runs.
-# 4. Avoid oversubscription.  Use either many DuckDB threads in one process, or many
+# 3. Avoid oversubscription.  Use either many DuckDB threads in one process, or many
 #    R workers with few DuckDB threads each.  Do not multiply both without thinking.
-# 5. Prefer simple SQL predicates such as LIKE over R regex helpers such as grepl()
+# 4. Prefer simple SQL predicates such as LIKE over R regex helpers such as grepl()
 #    when scanning very large Parquet datasets.
 # 6. Collect only the columns needed for the analysis.
+#
+# Use in project
+# --------------
+# A very long pipeline is complex to use.  Move all large chunks of programming
+# to functions and a subfolder - and use tar_source() to source those functions
 #
 # Before production use
 # ---------------------
@@ -62,16 +68,20 @@ tar_option_set(
 # IMPORTANT: this template places TEST_LIMIT at the end of the SQL query.  This is
 # different from putting head() first in a dplyr pipeline.  The filters and joins are
 # still tested before DuckDB returns only a limited number of rows.
-#TEST_LIMIT <- 10000L
-TEST_LIMIT <- NULL
+TEST_LIMIT <- 1000000L
+#TEST_LIMIT <- NULL
 
 # Threads used by a single DuckDB connection.  For one very large read, using many
 # threads in one connection is usually better than splitting the work across many R
 # workers.  If running many targets in parallel, reduce this value.
-DUCKDB_THREADS <- 20L
+# It is tempting to use a large number of thread, but these also introduce a large 
+# overhead and the value of increasing number fall quickly.  Further, many threads
+# can cause crashes.  There recommended number of 5 is based on a test where very
+# little was improved by increasing further to 20
+DUCKDB_THREADS <- 5L
 
 # =============================================================================
-# Helper functions
+# Helper functions - Should be moved to a R-file for project use
 # =============================================================================
 
 sql_quote_path <- function(path) {
@@ -123,14 +133,19 @@ read_sql_dt <- function(con, sql) {
   x
 }
 
+get_dirstart <- function(){
+  out <- "Z:/Workdata/703740/rawdata_parquet_ctp"
+  # out <- "/home/sambahome/zyp3740/zdrev/Workdata/703740/rawdata_parquet_ctp"
+  out
+}
+
 # =============================================================================
 # targets pipeline
 # =============================================================================
 
 list(
   tar_target(
-    dirstart,
-    "Z:/Workdata/703740/rawdata_parquet_ctp"
+    dirstart, get_dirstart()
   ),
   
   # ---------------------------------------------------------------------------
@@ -143,7 +158,6 @@ list(
   # ---------------------------------------------------------------------------
 tar_target(pop, {
     con <- open_duckdb(threads = DUCKDB_THREADS)
-    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     
     pop_dir <- file.path(dirstart, "Grunddata", "Population")
     
@@ -163,8 +177,10 @@ tar_target(pop, {
                   ")
       read_sql_dt(con, sql)
     }), fill = TRUE)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     
     # BEF files: 1985 onwards.  BEF already contains referencetid.
+    con <- open_duckdb(threads = DUCKDB_THREADS)
     bef_dirs <- list.files(pop_dir, pattern = "^bef", full.names = TRUE)
     bef <- rbindlist(lapply(bef_dirs, function(path) {
       sql <- glue("        
@@ -178,6 +194,7 @@ tar_target(pop, {
                   ")
       read_sql_dt(con, sql)
     }), fill = TRUE, ignore.attr=TRUE)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     
     dat <- rbindlist(list(fain, bef), fill = TRUE)
     names(dat) <- tolower(names(dat))
@@ -186,6 +203,7 @@ tar_target(pop, {
     
     # t_person supplies birth date.  We use DuckDB for consistency and select only
     # the needed columns.
+    con <- open_duckdb(threads = DUCKDB_THREADS)
     t_person_sql <- glue("      
                          SELECT        
                          v_pnr AS pnr,        
@@ -195,6 +213,7 @@ tar_target(pop, {
                          {limit_clause()}    
                          ")
     t_person <- read_sql_dt(con, t_person_sql)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     
     dat <- merge(dat, t_person, by = "pnr", all.x = TRUE)
     
@@ -208,13 +227,14 @@ tar_target(pop, {
     
     dat <- dat[, .(
       foed_dag = foed_dag[1],
-      foed_dag_person = foed_dag_person[1]
+      foed_dag_person = foed_dag_person[1],
       koen = koen[1],
       inn = referencetid[1],
       out = referencetid[.N]
     ), by = "pnr"]
     
     # Emigration after leaving BEF/FAIN.
+    con <- open_duckdb(threads = DUCKDB_THREADS)
     vnds_sql <- glue("
                      SELECT        
                      pnr,        
@@ -224,6 +244,7 @@ tar_target(pop, {
                      {limit_clause()}
                     ")
     vnds <- read_sql_dt(con, vnds_sql)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     names(vnds) <- tolower(names(vnds))
     vnds[, haend_dato := as.Date(haend_dato)]
     vnds <- merge(vnds, dat[, .(pnr, out)], by = "pnr", all.x = FALSE)
@@ -232,6 +253,7 @@ tar_target(pop, {
     vnds <- vnds[, .SD[1], by = "pnr"]
     
     # Death date.
+    con <- open_duckdb(threads = DUCKDB_THREADS)
     death_sql <- glue("
                       SELECT        
                       pnr,        
@@ -241,6 +263,7 @@ tar_target(pop, {
                       {limit_clause()}    
                     ")
     death <- read_sql_dt(con, death_sql)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     names(death) <- tolower(names(death))
     death[, doddato := as.Date(doddato)]
     
@@ -268,18 +291,18 @@ tar_target(
   # ---------------------------------------------------------------------------
 tar_target(cancer, {
     con <- open_duckdb(threads = DUCKDB_THREADS)
-    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     copy_pnr_filter(con, pnrlist)
-    
+    parquet_files <- parquet_glob(file.path(dirstart, 'Grunddata', 'cancer', 'tumor_aarlig.parquet'))
     sql <- glue("      
                 SELECT c.*      
-                FROM parquet_scan({sql_quote_path(parquet_glob(file.path(dirstart, 'Grunddata', 'cancer', 'tumor_aarlig.parquet')))}) AS c
+                FROM parquet_scan({sql_quote_path(parquet_files)}) AS c
                 INNER JOIN pnr_filter AS f        
                 ON c.pnr = f.pnr
                 {limit_clause()}
                ")
     
     dat <- read_sql_dt(con, sql)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     names(dat) <- tolower(names(dat))
     dat
   }),
@@ -289,12 +312,11 @@ tar_target(cancer, {
   # ---------------------------------------------------------------------------
   tar_target(death, {
     con <- open_duckdb(threads = DUCKDB_THREADS)
-    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     copy_pnr_filter(con, pnrlist)
-    
+    parquet_files <- parquet_glob(file.path(dirstart, 'Grunddata', 'death', 'dod.parquet'))
     sql <- glue("\n      
                 SELECT d.*      
-                FROM parquet_scan({sql_quote_path(parquet_glob(file.path(dirstart, 'Grunddata', 'death', 'dod.parquet')))}) 
+                FROM parquet_scan({sql_quote_path(parquet_files)}) 
                 AS d      
                 INNER JOIN pnr_filter AS f        
                 ON d.pnr = f.pnr      
@@ -302,6 +324,7 @@ tar_target(cancer, {
                ")
     
     dat <- read_sql_dt(con, sql)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     names(dat) <- tolower(names(dat))
     dat
   }),
@@ -316,7 +339,6 @@ tar_target(cancer, {
   # ---------------------------------------------------------------------------
 tar_target(lab, {
     con <- open_duckdb(threads = DUCKDB_THREADS)
-    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     copy_pnr_filter(con, pnrlist)
     
     lab_path <- file.path(dirstart, "Grunddata", "laboratory", "laboratorieproevesvar.parquet")
@@ -339,6 +361,7 @@ tar_target(lab, {
     # print(explain_query(con, sql))
     
     labdata <- read_sql_dt(con, sql)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     names(labdata) <- tolower(names(labdata))
     labs <- list(
       potassium = "NPU03230",
@@ -359,17 +382,16 @@ tar_target(lab, {
   # ---------------------------------------------------------------------------
 tar_target(amiangina, {
     con <- open_duckdb(threads = DUCKDB_THREADS)
-    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     copy_pnr_filter(con, pnrlist)
-    
-    # LPR1/2.  Prefix matching is written as LIKE expressions rather than grepl().
+    parquet_files <- parquet_glob(file.path(dirstart, 'Grunddata', 'lpr', 'diag_indl.parquet'))
+    # LPR1/2. 
     diag1_sql <- glue("      
                       SELECT        
                       d.pnr,        
                       d.diag,        
                       d.inddto,        
                       d.pattype      
-                      FROM parquet_scan({sql_quote_path(parquet_glob(file.path(dirstart, 'Grunddata', 'lpr', 'diag_indl.parquet')))}) AS d      
+                      FROM parquet_scan({sql_quote_path(parquet_files)}) AS d      
                       INNER JOIN pnr_filter AS f        
                       ON d.pnr = f.pnr      
                       WHERE d.pattype = '0'        
@@ -377,7 +399,7 @@ tar_target(amiangina, {
                       {limit_clause()}    
                      ")
     diag1 <- read_sql_dt(con, diag1_sql)
-    setDT(diag1)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     names(diag1) <- tolower(names(diag1))
     diags <- list(
       ami = c("410", "DI21"),
@@ -386,6 +408,9 @@ tar_target(amiangina, {
     diag1a <- findCondition(diag1, "diag", c("pnr", "inddto"), diags, match = "start")
     
     # LPR3.  Join diagnoses to contacts inside DuckDB before collect().
+    con <- open_duckdb(threads = DUCKDB_THREADS)
+    parquet_files1 <- parquet_glob(file.path(dirstart, 'Grunddata', 'lpr', 'diagnoser.parquet'))
+    parquet_files2 <- parquet_glob(file.path(dirstart, 'Grunddata', 'lpr', 'kontakter.parquet'))
     diag3_sql <- glue("      
                       SELECT        
                       k.cpr AS pnr,        
@@ -393,8 +418,8 @@ tar_target(amiangina, {
                       k.dato_start,\n        k.tidspunkt_start,        
                       k.dato_slut,\n        k.tidspunkt_slut,        
                       k.kontakttype      
-                      FROM parquet_scan({sql_quote_path(parquet_glob(file.path(dirstart, 'Grunddata', 'lpr', 'diagnoser.parquet')))}) AS d      
-                      INNER JOIN parquet_scan({sql_quote_path(parquet_glob(file.path(dirstart, 'Grunddata', 'lpr', 'kontakter.parquet')))}) AS k        
+                      FROM parquet_scan({sql_quote_path(parquet_files1)}) AS d      
+                      INNER JOIN parquet_scan({sql_quote_path(parquet_files2)}) AS k        
                       ON d.dw_ek_kontakt = k.dw_ek_kontakt      
                       INNER JOIN pnr_filter AS f        
                       ON k.cpr = f.pnr      
@@ -403,8 +428,8 @@ tar_target(amiangina, {
                       {limit_clause()}    
                      ")
     diag3 <- read_sql_dt(con, diag3_sql)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     names(diag3) <- tolower(names(diag3))
-    setDT(diag3)
     
     diag3[, start := as.POSIXct(paste(dato_start, tidspunkt_start))]
     diag3[!is.na(dato_slut) & !is.na(tidspunkt_slut), slut := as.POSIXct(paste(dato_slut, tidspunkt_slut))]
@@ -421,7 +446,6 @@ tar_target(amiangina, {
   # ---------------------------------------------------------------------------
 tar_target(med, {
     con <- open_duckdb(threads = DUCKDB_THREADS)
-    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     copy_pnr_filter(con, pnrlist)
     
     med_dir <- file.path(dirstart, "Grunddata", "medication")
@@ -444,10 +468,11 @@ tar_target(med, {
                   OR m.atc LIKE 'C07%'        
                   {limit_clause()}      
                  ")
-      read_sql_dt(con, sql)
+      dat <- read_sql_dt(con, sql)
+      names(dat) <- tolower(dat)
+      dat
     }), fill = TRUE)
-    names(dat) <- tolower(names(dat))
-    setDT(dat)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     medications <- list(
       diuretics = "C03",
       betablocker = "C07"
@@ -485,7 +510,6 @@ tar_target(med, {
   # ---------------------------------------------------------------------------
   tar_target(education, {
     con <- open_duckdb(threads = DUCKDB_THREADS)
-    on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
     copy_pnr_filter(con, pnrlist)
     
     edu_dir <- file.path(dirstart, "Grunddata", "social")
@@ -504,6 +528,7 @@ tar_target(med, {
                  ")
       read_sql_dt(con, sql)
     }), fill = TRUE)
+    DBI::dbDisconnect(con, shutdown = TRUE)
     str(dat)
     names(dat) <- tolower(names(dat))
     # Optional study-specific step, if edu_code is available in the project:
