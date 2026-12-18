@@ -1,0 +1,12 @@
+---
+title: "Ethics"
+output: pdf_document
+date: "2026-12-18"
+---
+
+The following is a standard ethics statement for papers.  It may need adjustment for specific purposes
+
+*Approval to process and access the data for this study was granted by the Capital Region of Denmark in accordance with the Danish Data Protection Act and the General Data Protection Regulation (GDPR).*
+
+You may add permissions from Statistics Denmark, The Health Data Agency and other providers, but strictly these are not necessary
+
